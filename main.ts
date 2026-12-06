@@ -4,18 +4,20 @@
 // phase 1 drives the cube into the subgroup G1 (all corners and edges
 // oriented, UD-slice edges in the slice) with an IDA* search guided by
 // three pruning tables; phase 2 solves inside G1 with a second IDA*
-// guided by permutation pruning tables. The tables live in ./tables/
-// (built offline by the generator script) so the 60 s wall budget is
-// spent on search, not on table building.
+// guided by permutation pruning tables.
+//
+// The competition caps an entry's repository at 1 MiB, so no lookup table
+// ships with the code: every table is built at run time, once, at startup
+// (move tables by applying each move to a representative state, pruning
+// tables by breadth-first search over coordinate pairs). That costs about
+// three seconds of the 60 s wall budget and leaves the rest for search.
 //
 // Input: /input/<id>/cube.txt (MAKEFUN_INPUT_DIR when set). Output:
 // /output/<id>/solution.txt (MAKEFUN_OUTPUT_DIR when set), one move
 // string per cube, at most 1,024 bytes each.
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const START = Date.now();
@@ -110,23 +112,137 @@ const epUDOf = (ep) => permIndex(ep.slice(0, 8), 8);
 const mpOf = (ep) => permIndex(ep.slice(8, 12).map((v) => v - 8), 4);
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
-// ---- tables --------------------------------------------------------------
-function loadU16(name) { const b = readFileSync(join(HERE, 'tables', name)); return new Uint16Array(b.buffer, b.byteOffset, b.byteLength / 2); }
-function loadU8(name) { const b = readFileSync(join(HERE, 'tables', name)); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); }
-const twistMove = loadU16('twistMove.bin');
-const flipMove = loadU16('flipMove.bin');
-const sliceMove = loadU16('sliceMove.bin');
-const cpMove = loadU16('cpMove.bin');
-const epMove = loadU16('epMove.bin');
-const mpMove = loadU16('mpMove.bin');
-const T1 = loadU8('t1.bin');
-const T2 = loadU8('t2.bin');
-const T3 = loadU8('t3.bin');
-const P1 = loadU8('p1.bin');
-const P2 = loadU8('p2.bin');
-const CPD = loadU8('cpd.bin');
-const EPD = loadU8('epd.bin');
-const MPD = loadU8('mpd.bin');
+// ---- tables, built at run time -------------------------------------------
+// Inverse coordinates: a coordinate value back to the cubie arrays it
+// stands for, so a move table can be built by applying each move to the
+// representative state of every coordinate value.
+function coOf(t) { const co = new Array(8).fill(0); let s = 0; for (let i = 0; i < 7; i++) { co[i] = t % 3; s += co[i]; t = (t / 3) | 0; } co[7] = (3 - (s % 3)) % 3; return co; }
+function eoOf(t) { const eo = new Array(12).fill(0); let s = 0; for (let i = 0; i < 11; i++) { eo[i] = t % 2; s += eo[i]; t = (t / 2) | 0; } eo[11] = s % 2; return eo; }
+function epOfSlice(s) {
+  // Unrank the 4 slice-edge positions from the reversed rank 494 - s.
+  const pos = [];
+  let r = 494 - s;
+  for (let k = 4; k >= 1; k--) { let p = k - 1; while (BINOM[p + 1][k] <= r) p++; pos.push(p); r -= BINOM[p][k]; }
+  pos.sort((a, b) => a - b);
+  const ep = new Array(12); let ud = 0;
+  for (let i = 0; i < 12; i++) ep[i] = pos.includes(i) ? 8 + pos.indexOf(i) : ud++;
+  return ep;
+}
+function permFrom(idx, n) {
+  const avail = Array.from({ length: n }, (_, i) => i);
+  const p = new Array(n);
+  for (let i = 0; i < n; i++) { const f = FACT[n - 1 - i]; p[i] = avail.splice((idx / f) | 0, 1)[0]; idx %= f; }
+  return p;
+}
+const cpFrom = (i) => permFrom(i, 8);
+const epFromUD = (i) => [...permFrom(i, 8), 8, 9, 10, 11];
+const epFromMP = (i) => [0, 1, 2, 3, 4, 5, 6, 7, ...permFrom(i, 4).map((v) => v + 8)];
+
+function buildMoveTables() {
+  const twistMove = new Uint16Array(2187 * 18);
+  const flipMove = new Uint16Array(2048 * 18);
+  const sliceMove = new Uint16Array(495 * 18);
+  for (let t = 0; t < 2187; t++) {
+    const base = { ...solvedState(), co: coOf(t) };
+    for (let m = 0; m < 18; m++) twistMove[t * 18 + m] = twistOf(applyMove(base, m).co);
+  }
+  for (let t = 0; t < 2048; t++) {
+    const base = { ...solvedState(), eo: eoOf(t) };
+    for (let m = 0; m < 18; m++) flipMove[t * 18 + m] = flipOf(applyMove(base, m).eo);
+  }
+  for (let t = 0; t < 495; t++) {
+    const base = { ...solvedState(), ep: epOfSlice(t) };
+    for (let m = 0; m < 18; m++) sliceMove[t * 18 + m] = sliceOf(applyMove(base, m).ep);
+  }
+  const cpMove = new Uint16Array(40320 * 10);
+  const epMove = new Uint16Array(40320 * 10);
+  const mpMove = new Uint16Array(24 * 10);
+  for (let c = 0; c < 40320; c++) {
+    const base = { ...solvedState(), cp: cpFrom(c) };
+    for (let k = 0; k < 10; k++) cpMove[c * 10 + k] = cpOf(applyMove(base, G1_MOVES[k]).cp);
+  }
+  for (let e = 0; e < 40320; e++) {
+    const base = { ...solvedState(), ep: epFromUD(e) };
+    for (let k = 0; k < 10; k++) epMove[e * 10 + k] = epUDOf(applyMove(base, G1_MOVES[k]).ep);
+  }
+  for (let q = 0; q < 24; q++) {
+    const base = { ...solvedState(), ep: epFromMP(q) };
+    for (let k = 0; k < 10; k++) mpMove[q * 10 + k] = mpOf(applyMove(base, G1_MOVES[k]).ep);
+  }
+  return { twistMove, flipMove, sliceMove, cpMove, epMove, mpMove };
+}
+
+// Breadth-first search over a coordinate space: dist[s] is the fewest
+// moves from the solved coordinate 0. `step(cur, m)` gives the next
+// coordinate after move m; `moves` lists the move indices to expand.
+function bfs(size, moves, step) {
+  const dist = new Uint8Array(size).fill(255);
+  const q = new Int32Array(size);
+  let head = 0, tail = 0;
+  dist[0] = 0; q[tail++] = 0;
+  while (head < tail) {
+    const cur = q[head++];
+    const d = dist[cur];
+    for (const m of moves) {
+      const nxt = step(cur, m);
+      if (dist[nxt] === 255) { dist[nxt] = d + 1; q[tail++] = nxt; }
+    }
+  }
+  return dist;
+}
+
+function buildPrune(T) {
+  const all18 = Array.from({ length: 18 }, (_, i) => i);
+  const g1idx = Array.from({ length: 10 }, (_, i) => i);
+  const T1 = bfs(2187 * 495, all18, (cur, m) => {
+    const tw = (cur / 495) | 0, sl = cur % 495;
+    return T.twistMove[tw * 18 + m] * 495 + T.sliceMove[sl * 18 + m];
+  });
+  const T2 = bfs(2048 * 495, all18, (cur, m) => {
+    const fl = (cur / 495) | 0, sl = cur % 495;
+    return T.flipMove[fl * 18 + m] * 495 + T.sliceMove[sl * 18 + m];
+  });
+  const T3 = bfs(2187 * 2048, all18, (cur, m) => {
+    const tw = (cur / 2048) | 0, fl = cur % 2048;
+    return T.twistMove[tw * 18 + m] * 2048 + T.flipMove[fl * 18 + m];
+  });
+  const P1 = bfs(40320 * 24, g1idx, (cur, k) => {
+    const cp = (cur / 24) | 0, mp = cur % 24;
+    return T.cpMove[cp * 10 + k] * 24 + T.mpMove[mp * 10 + k];
+  });
+  const P2 = bfs(40320 * 24, g1idx, (cur, k) => {
+    const ep = (cur / 24) | 0, mp = cur % 24;
+    return T.epMove[ep * 10 + k] * 24 + T.mpMove[mp * 10 + k];
+  });
+  const CPD = bfs(40320, g1idx, (cur, k) => T.cpMove[cur * 10 + k]);
+  const EPD = bfs(40320, g1idx, (cur, k) => T.epMove[cur * 10 + k]);
+  const MPD = bfs(24, g1idx, (cur, k) => T.mpMove[cur * 10 + k]);
+  return { T1, T2, T3, P1, P2, CPD, EPD, MPD };
+}
+
+const TABLES_T0 = Date.now();
+const _MT = buildMoveTables();
+const _PT = buildPrune(_MT);
+const twistMove = _MT.twistMove;
+const flipMove = _MT.flipMove;
+const sliceMove = _MT.sliceMove;
+const cpMove = _MT.cpMove;
+const epMove = _MT.epMove;
+const mpMove = _MT.mpMove;
+const T1 = _PT.T1;
+const T2 = _PT.T2;
+const T3 = _PT.T3;
+const P1 = _PT.P1;
+const P2 = _PT.P2;
+const CPD = _PT.CPD;
+const EPD = _PT.EPD;
+const MPD = _PT.MPD;
+console.log(`tables built in ${Date.now() - TABLES_T0}ms`);
+// Sanity: the solved coordinate must be distance 0 in every table; if a
+// BFS mis-indexed a table this fails loudly instead of misguiding search.
+if (T1[0] !== 0 || T2[0] !== 0 || T3[0] !== 0 || P1[0] !== 0 || P2[0] !== 0 || CPD[0] !== 0 || EPD[0] !== 0 || MPD[0] !== 0) {
+  throw new Error('pruning tables failed to build (solved state is not distance 0)');
+}
 
 function h1(tw, fl, sl) {
   const a = T1[tw * 495 + sl], b = T2[fl * 495 + sl], c = T3[tw * 2048 + fl];

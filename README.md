@@ -8,7 +8,7 @@ A from-scratch two-phase solver (Kociemba's method, re-derived here): phase 1 dr
 
 ## How it works
 
-`main.ts` (Node 22, standard library only) reads `/input/<id>/cube.txt` for each of the 10 instances, searches, and writes `/output/<id>/solution.txt` (or the `$MAKEFUN_INPUT_DIR` / `$MAKEFUN_OUTPUT_DIR` paths when set). The pruning and move tables in `tables/` were built offline by the generator script from the cubie model and the competition's own move definitions, so the run spends its wall budget on search instead of table building.
+`main.ts` (Node 22, standard library only) reads `/input/<id>/cube.txt` for each of the 10 instances, searches, and writes `/output/<id>/solution.txt` (or the `$MAKEFUN_INPUT_DIR` / `$MAKEFUN_OUTPUT_DIR` paths when set). No lookup table ships with the code: the move and pruning tables are built at run time at startup (move tables by applying each move to a representative state, pruning tables by breadth-first search over coordinate pairs), which takes about 3 seconds of the 60-second wall budget.
 
 Run it locally on the practice set:
 
